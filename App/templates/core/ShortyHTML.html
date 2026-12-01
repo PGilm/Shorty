@@ -80,6 +80,9 @@ ShortyHTML
             activeFilename: '',
             initialized: false
         };
+        let activeBrowserShortcuts = [];
+        let activeBrowserShortcutFilename = '';
+        let browserShortcutCaptureBuffer = '';
 
         function isLocalFsMode() {
             return shortyFsState.mode === 'local' && !!shortyFsState.directoryHandle;
@@ -114,6 +117,7 @@ ShortyHTML
         }
 
         function clearRenderedTable() {
+            clearBrowserShortcuts();
             const container = getTableContainer();
             if (!container) return;
             container.innerHTML = '';
@@ -129,6 +133,7 @@ ShortyHTML
             loadTableSettingsFromMarkup(tableHtml);
             container.innerHTML = '';
             if (!tableHtml) {
+                clearBrowserShortcuts();
                 applyTableStyles();
                 return;
             }
@@ -141,6 +146,7 @@ ShortyHTML
                 ensureSyntheticRow(table);
             }
             applyTableStyles();
+            syncBrowserShortcuts();
         }
 
         function ensureSyntheticRow(table) {
@@ -507,6 +513,7 @@ ShortyHTML
             loadRuntimeTableFromMarkup(text, safeFilename);
             shortyFsState.activeFilename = safeFilename;
             localStorage.setItem('lastTableFilename', safeFilename);
+            syncBrowserShortcuts();
         }
 
         async function writeLocalHtmlFile(filename, tableHtml) {
@@ -575,6 +582,7 @@ ShortyHTML
                 localStorage.setItem('lastTableFilename', basename);
                 shortyFsState.activeFilename = basename;
                 clearStorageMessage();
+                syncBrowserShortcuts();
                 return;
             }
             if (allowAutosubmit) {
@@ -582,6 +590,7 @@ ShortyHTML
                 if (lastTable && data.includes(lastTable)) {
                     tableSelect.value = lastTable;
                     shortyFsState.activeFilename = lastTable;
+                    clearBrowserShortcuts();
                     tableSelect.form.submit();
                     return;
                 }
@@ -591,6 +600,7 @@ ShortyHTML
             }
             tableSelect.value = '';
             clearStorageMessage();
+            syncBrowserShortcuts();
         }
 
         async function connectLocalFolderFromPrompt() {
@@ -698,6 +708,7 @@ ShortyHTML
 
             // Handle file selection changes.
             tableSelect.addEventListener('change', function() {
+                clearBrowserShortcuts();
                 if (this.value === NEW_TABLE_OPTION_VALUE) {
                     createNewHtmlTableFromSelect(tableSelect);
                     return;
@@ -837,6 +848,7 @@ ShortyHTML
         function restoreTableSelection(tableSelect, fallbackValue) {
             const hasFallback = fallbackValue && Array.from(tableSelect.options).some(o => o.value === fallbackValue);
             tableSelect.value = hasFallback ? fallbackValue : '';
+            syncBrowserShortcuts();
         }
 
         function createNewHtmlTableFromSelect(tableSelect) {
@@ -1029,6 +1041,334 @@ ShortyHTML
             const div = cell.querySelector('div');
             if (div) return div.innerText || '';
             return cell.innerText || '';
+        }
+
+        function normalizeBrowserName(value) {
+            return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        }
+
+        function isShortcutFilenameForThisBrowser(filename) {
+            const basename = String(filename || '').split(/[\\/]/).pop() || '';
+            if (!/^Shortcuts/i.test(basename)) return false;
+
+            const stem = basename.replace(/\.html$/i, '');
+            const suffix = stem.replace(/^Shortcuts/i, '').replace(/^[\s._-]+/, '').trim();
+            // Numeric variants such as "Shortcuts 2.html" are still general
+            // shortcut tables, not application filters.
+            if (!suffix || /^\d+$/.test(suffix)) return true;
+
+            const filter = normalizeBrowserName(suffix.replace(/\.(exe|app)$/i, ''));
+            if (!filter) return true;
+
+            const userAgent = String(navigator.userAgent || '').toLowerCase();
+            const brands = navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)
+                ? navigator.userAgentData.brands.map(item => String(item.brand || '').toLowerCase())
+                : [];
+            const googleChromeBrand = brands.some(name => name.includes('google chrome'));
+            const chromiumBrand = brands.some(name => name.includes('chromium'));
+            let browserAliases = [];
+            if (/edg\//i.test(userAgent) || brands.some(name => name.includes('edge'))) {
+                browserAliases = ['edge', 'microsoft edge', 'msedge', 'msedge.exe', 'edg'];
+            } else if (/opr\//i.test(userAgent) || /opera/i.test(userAgent)) {
+                browserAliases = ['opera', 'opera.exe', 'opr'];
+            } else if (navigator.brave || /brave/i.test(userAgent) || brands.some(name => name.includes('brave'))) {
+                browserAliases = ['brave', 'brave browser', 'brave.exe'];
+            } else if (/vivaldi/i.test(userAgent)) {
+                browserAliases = ['vivaldi', 'vivaldi.exe'];
+            } else if (/firefox\//i.test(userAgent) || /fxios\//i.test(userAgent)) {
+                browserAliases = ['firefox', 'mozilla firefox', 'firefox.exe', 'fxios'];
+            } else if (/crios\//i.test(userAgent)) {
+                browserAliases = ['chrome', 'google chrome', 'crios'];
+            } else if (googleChromeBrand) {
+                browserAliases = ['chrome', 'google chrome', 'chrome.exe'];
+            } else if (chromiumBrand) {
+                browserAliases = ['chromium', 'chromium.exe'];
+            } else if (/chrome\//i.test(userAgent)) {
+                browserAliases = ['chrome', 'google chrome', 'chrome.exe'];
+            } else if (/safari\//i.test(userAgent) && !/chrome|crios|chromium|edg|opr/i.test(userAgent)) {
+                browserAliases = ['safari', 'com.apple.safari', 'safari.app'];
+            }
+
+            return browserAliases.some(alias => normalizeBrowserName(alias) === filter || filter.includes(normalizeBrowserName(alias)));
+        }
+
+        function clearBrowserShortcuts() {
+            activeBrowserShortcuts = [];
+            activeBrowserShortcutFilename = '';
+            browserShortcutCaptureBuffer = '';
+        }
+
+        function syncBrowserShortcuts() {
+            const select = getTableSelect();
+            const filename = select ? select.value : '';
+            const container = getTableContainer();
+            const table = container ? container.querySelector('table.ShortyTable') : null;
+            if (!filename || !table || !isShortcutFilenameForThisBrowser(filename)) {
+                clearBrowserShortcuts();
+                return;
+            }
+
+            const shortcuts = [];
+            table.querySelectorAll('tbody tr').forEach(row => {
+                if (row.dataset.shortySyntheticRow === 'true') return;
+                const cells = Array.from(row.querySelectorAll('td')).filter(isDataCell);
+                if (cells.length < 2) return;
+                const shortName = extractCellPlainText(cells[0]).trim();
+                const longForm = extractCellPlainText(cells[1]);
+                if (!shortName || !longForm) return;
+                shortcuts.push({ shortName: shortName, longForm: longForm });
+            });
+
+            shortcuts.sort((a, b) => b.shortName.length - a.shortName.length);
+            activeBrowserShortcuts = shortcuts;
+            activeBrowserShortcutFilename = filename;
+        }
+
+        function getEditableElement(target) {
+            if (!(target instanceof Element)) return null;
+            if (target instanceof HTMLTextAreaElement) return target;
+            if (target instanceof HTMLInputElement) {
+                const type = (target.type || 'text').toLowerCase();
+                return ['text', 'search', 'email', 'url', 'tel'].includes(type) ? target : null;
+            }
+            const editor = target.closest('[contenteditable="true"]');
+            return editor && editor.isContentEditable ? editor : null;
+        }
+
+        function getTextBeforeCaret(editor) {
+            if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) {
+                if (editor.selectionStart === null || editor.selectionEnd === null || editor.selectionStart !== editor.selectionEnd) return null;
+                return editor.value.slice(0, editor.selectionStart);
+            }
+            const selection = window.getSelection();
+            if (!selection || selection.rangeCount === 0 || !selection.isCollapsed) return null;
+            const caret = selection.getRangeAt(0);
+            if (!editor.contains(caret.startContainer)) return null;
+            const prefix = document.createRange();
+            prefix.selectNodeContents(editor);
+            prefix.setEnd(caret.startContainer, caret.startOffset);
+            return prefix.toString();
+        }
+
+        function findShortcutAtCaret(textBeforeCaret) {
+            if (textBeforeCaret === null) return null;
+            for (const shortcut of activeBrowserShortcuts) {
+                const start = textBeforeCaret.length - shortcut.shortName.length;
+                if (start < 0) continue;
+                const typed = textBeforeCaret.slice(start);
+                if (typed.toLocaleLowerCase() !== shortcut.shortName.toLocaleLowerCase()) continue;
+                const precedingCharacter = textBeforeCaret.slice(0, start).slice(-1);
+                if (precedingCharacter && /[a-z0-9_]/i.test(precedingCharacter)) continue;
+                return shortcut;
+            }
+            return null;
+        }
+
+        function isShortyTableEdit(editor) {
+            if (!editor || !editor.closest) return false;
+            const table = editor.closest('#shorty-table-container table.ShortyTable');
+            const cell = editor.closest('td');
+            const row = cell ? cell.closest('tr') : null;
+            if (!table || !cell || !row || !isDataCell(cell)) return false;
+            return row.dataset.shortySyntheticRow === 'true' || row.classList.contains('shorty-row-editing');
+        }
+
+        function isShortcutDefinitionField(editor) {
+            const table = editor && editor.closest ? editor.closest('#shorty-table-container table.ShortyTable') : null;
+            const cell = editor && editor.closest ? editor.closest('td') : null;
+            if (!table || !cell || !activeBrowserShortcutFilename) return false;
+            const dataCells = Array.from(cell.parentElement.querySelectorAll('td')).filter(isDataCell);
+            return dataCells.length > 0 && dataCells[0] === cell;
+        }
+
+        function insertTextWithLineBreaks(range, value) {
+            const fragment = document.createDocumentFragment();
+            const parts = String(value || '').replace(/\r\n?/g, '\n').split('\n');
+            parts.forEach((part, index) => {
+                if (part) fragment.appendChild(document.createTextNode(part));
+                if (index < parts.length - 1) fragment.appendChild(document.createElement('br'));
+            });
+            const lastInsertedNode = fragment.lastChild;
+            range.deleteContents();
+            range.insertNode(fragment);
+            if (lastInsertedNode && lastInsertedNode.parentNode) {
+                range.setStartAfter(lastInsertedNode);
+                range.collapse(true);
+                const selection = window.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+            }
+        }
+
+        function replaceShortcutAtCaret(editor, shortcut, delimiter) {
+            if (editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement) {
+                const caret = editor.selectionStart;
+                const start = caret - shortcut.shortName.length;
+                if (start < 0 || editor.selectionEnd !== caret) return false;
+                editor.setRangeText(shortcut.longForm + delimiter, start, caret, 'end');
+                dispatchShortcutInputEvent(editor, shortcut.longForm + delimiter);
+                return true;
+            }
+
+            const selection = window.getSelection();
+            if (!selection || selection.rangeCount === 0 || !selection.isCollapsed) return false;
+            const caret = selection.getRangeAt(0);
+            let textNode = caret.startContainer;
+            let offset = caret.startOffset;
+            if (textNode.nodeType !== Node.TEXT_NODE) {
+                const priorChild = textNode.childNodes[offset - 1];
+                if (!priorChild) return false;
+                textNode = priorChild;
+                while (textNode && textNode.lastChild) textNode = textNode.lastChild;
+                if (textNode.nodeType !== Node.TEXT_NODE) return false;
+                offset = textNode.textContent.length;
+            }
+            const start = offset - shortcut.shortName.length;
+            if (start < 0 || textNode.textContent.slice(start, offset).toLocaleLowerCase() !== shortcut.shortName.toLocaleLowerCase()) return false;
+
+            const replacementRange = document.createRange();
+            replacementRange.setStart(textNode, start);
+            replacementRange.setEnd(textNode, offset);
+            insertTextWithLineBreaks(replacementRange, shortcut.longForm + delimiter);
+            dispatchShortcutInputEvent(editor, shortcut.longForm + delimiter);
+            return true;
+        }
+
+        function dispatchShortcutInputEvent(editor, text) {
+            let inputEvent;
+            try {
+                inputEvent = new InputEvent('input', {
+                    bubbles: true,
+                    inputType: 'insertReplacementText',
+                    data: text
+                });
+            } catch (e) {
+                inputEvent = new Event('input', { bubbles: true });
+            }
+            editor.dispatchEvent(inputEvent);
+        }
+
+        function isBrowserShortcutPrefix(value) {
+            const candidate = String(value || '').toLocaleLowerCase();
+            return activeBrowserShortcuts.some(shortcut => shortcut.shortName.toLocaleLowerCase().startsWith(candidate));
+        }
+
+        function handleUnfocusedFieldShortcut(event) {
+            const target = event.target;
+            if (target instanceof Element && target.closest('input, textarea, select, button, [contenteditable="true"]')) {
+                browserShortcutCaptureBuffer = '';
+                return false;
+            }
+            if (event.key === 'Backspace') {
+                browserShortcutCaptureBuffer = browserShortcutCaptureBuffer.slice(0, -1);
+                return false;
+            }
+
+            const delimiter = event.key === 'Enter' ? '\n' : event.key;
+            const isBoundary = event.key === 'Enter' || (delimiter && delimiter.length === 1 && !/[a-z0-9_]/i.test(delimiter));
+            if (isBoundary) {
+                const shortcut = findShortcutAtCaret(browserShortcutCaptureBuffer);
+                if (shortcut) {
+                    copyShortcutToClipboard(shortcut.longForm, null).catch(error => {
+                        console.warn('Unable to copy shortcut expansion to clipboard:', error);
+                    });
+                    browserShortcutCaptureBuffer = '';
+                    event.preventDefault();
+                    return true;
+                }
+                browserShortcutCaptureBuffer += delimiter;
+                if (!isBrowserShortcutPrefix(browserShortcutCaptureBuffer)) browserShortcutCaptureBuffer = '';
+            } else if (event.key && event.key.length === 1) {
+                browserShortcutCaptureBuffer += event.key;
+            } else if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) {
+                browserShortcutCaptureBuffer = '';
+            }
+
+            const longestShortcut = activeBrowserShortcuts.reduce((longest, shortcut) => Math.max(longest, shortcut.shortName.length), 0);
+            if (browserShortcutCaptureBuffer.length > longestShortcut + 1) {
+                browserShortcutCaptureBuffer = browserShortcutCaptureBuffer.slice(-(longestShortcut + 1));
+            }
+            return false;
+        }
+
+        async function copyShortcutToClipboard(text, restoreTarget) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    return;
+                } catch (e) {
+                    // Use the copy command fallback for browsers without clipboard permission.
+                }
+            }
+
+            const active = document.activeElement;
+            let selectionRange = null;
+            let inputSelection = null;
+            if (active && active.isContentEditable) {
+                const selection = window.getSelection();
+                if (selection && selection.rangeCount) selectionRange = selection.getRangeAt(0).cloneRange();
+            } else if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+                inputSelection = { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection };
+            }
+
+            const temporary = document.createElement('textarea');
+            temporary.value = text;
+            temporary.setAttribute('readonly', '');
+            temporary.style.position = 'fixed';
+            temporary.style.left = '-9999px';
+            temporary.style.top = '0';
+            document.body.appendChild(temporary);
+            temporary.focus();
+            temporary.select();
+            const copied = document.execCommand('copy');
+            temporary.remove();
+
+            const focusTarget = restoreTarget && restoreTarget.isConnected ? restoreTarget : active;
+            if (focusTarget && focusTarget.isConnected && typeof focusTarget.focus === 'function') {
+                focusTarget.focus({ preventScroll: true });
+                if (inputSelection && (focusTarget instanceof HTMLInputElement || focusTarget instanceof HTMLTextAreaElement)) {
+                    focusTarget.setSelectionRange(inputSelection.start, inputSelection.end, inputSelection.direction || 'none');
+                } else if (selectionRange && focusTarget.isContentEditable) {
+                    const selection = window.getSelection();
+                    selection.removeAllRanges();
+                    selection.addRange(selectionRange);
+                }
+            }
+            if (!copied) throw new Error('Clipboard copy was not available');
+        }
+
+        function handleBrowserShortcutKeydown(event) {
+            if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return false;
+            if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+            if (!activeBrowserShortcuts.length || !activeBrowserShortcutFilename) return false;
+            const tableSelect = getTableSelect();
+            if (!tableSelect || tableSelect.value !== activeBrowserShortcutFilename) return false;
+            const editor = getEditableElement(event.target);
+            if (!editor) return handleUnfocusedFieldShortcut(event);
+            browserShortcutCaptureBuffer = '';
+            const key = event.key;
+            if (!key || key === 'Tab' || key === 'Backspace' || key === 'Delete') return false;
+            if (key !== 'Enter' && key.length > 1) return false;
+            if (key !== 'Enter' && /[a-z0-9_]/i.test(key)) return false;
+            if (editor.disabled || editor.readOnly) return false;
+            // Keep the first column usable for defining shortcut names in the
+            // active Shortcuts table itself.
+            if (isShortcutDefinitionField(editor)) return false;
+            const textBeforeCaret = getTextBeforeCaret(editor);
+            const shortcut = findShortcutAtCaret(textBeforeCaret);
+            if (!shortcut) return false;
+
+            const delimiter = key === 'Enter' ? '\n' : key;
+            const replaceInPlace = isShortyTableEdit(editor) && replaceShortcutAtCaret(editor, shortcut, delimiter);
+            if (replaceInPlace) {
+                event.preventDefault();
+                return true;
+            }
+
+            copyShortcutToClipboard(shortcut.longForm, editor).catch(error => {
+                console.warn('Unable to copy shortcut expansion to clipboard:', error);
+            });
+            return false;
         }
 
         function getTextCellEditorDiv(cell, createIfMissing) {
@@ -1556,6 +1896,7 @@ ShortyHTML
         });
 
         document.addEventListener('keydown', function(event) {
+            if (handleBrowserShortcutKeydown(event)) return;
             if (event.defaultPrevented || event.isComposing) return;
             if (event.key !== 'Enter') return;
             if (!(event.target instanceof Element)) return;
@@ -1566,6 +1907,20 @@ ShortyHTML
             if (!cell || !isDataCell(cell) || getCellMode(cell) !== CELL_MODE_TEXT) return;
             event.preventDefault();
             insertEditableLineBreak();
+        });
+
+        document.addEventListener('input', function(event) {
+            if (!(event.target instanceof Element)) return;
+            if (event.target.closest('#shorty-table-container table.ShortyTable')) {
+                syncBrowserShortcuts();
+            }
+        });
+
+        document.addEventListener('focusin', function() {
+            browserShortcutCaptureBuffer = '';
+        });
+        document.addEventListener('pointerdown', function() {
+            browserShortcutCaptureBuffer = '';
         });
 
         // Restore saved display settings, then apply the app's CSS.
